@@ -42,6 +42,8 @@ G_GRID = np.linspace(-2.0, 2.0, 801)
 OVERDISPERSION = 0.08
 Z80 = 1.2816
 PSEUDO_COUNT = 0.5          # keeps the rate > 0 for papers with no citations yet
+PSEUDO_MIN_EXPOSURE = 0.5   # years the pseudo count is spread over, at least
+MIN_EXPOSURE = 30 / 365.25  # years; observed citations are never extrapolated from less
 TREND_THRESHOLD = 0.2       # |g| above this is labelled accelerating / slowing
 INFORMATIVE_RATIO = 0.75    # posterior sd of g must shrink below this * prior sd
 AUTHOR_FIT_MIN_YEARS = 3    # the profile fit always spans at least this many years
@@ -104,7 +106,9 @@ def fit_rate(intervals, prior_mean, prior_sd):
     i = int(np.argmax(logpost))
     g_mean = float((post * G_GRID).sum())
     g_sd = float(math.sqrt(max((post * (G_GRID - g_mean) ** 2).sum(), 0.0)))
-    rate = (total + PSEUDO_COUNT) / float(w_sum[i])
+    # Without the floors, a paper first seen yesterday gets PSEUDO_COUNT per day (~180/yr).
+    exposure = float(w_sum[i])
+    rate = total / max(exposure, MIN_EXPOSURE) + PSEUDO_COUNT / max(exposure, PSEUDO_MIN_EXPOSURE)
     return RateFit(rate=rate, growth=float(G_GRID[i]), growth_sd=g_sd, prior_sd=prior_sd)
 
 
