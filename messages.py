@@ -10,12 +10,16 @@ TREND_WORD = {"up": "accelerating", "flat": "steady", "down": "slowing", None: N
 TELEGRAM_LIMIT = 4096
 TOP_MOVERS = 5
 LIST_MAX = 15
+CITERS_MAX = 5          # citing papers listed per paper in the daily message
+
+
+def _short(text, n):
+    t = " ".join(text.split())
+    return t if len(t) <= n else t[: n - 1].rstrip(" ,:;-") + "…"
 
 
 def _title(p, n=70):
-    t = " ".join(p.title.split())
-    t = t if len(t) <= n else t[: n - 1].rstrip(" ,:;-") + "…"
-    return escape(t, quote=False)
+    return escape(_short(p.title, n), quote=False)
 
 
 def _signed(n):
@@ -28,9 +32,36 @@ def _year_end(report):
             f"<i>(likely {a.citedby + a.lo:,.0f}–{a.citedby + a.hi:,.0f})</i>")
 
 
-def daily(report, new_pubs, changed):
-    """new_pubs: [PaperForecast]; changed: [(PaperForecast, delta)]. None when nothing happened."""
-    if not new_pubs and not changed:
+def _citer_lines(found, limit=CITERS_MAX):
+    """Lines listing the papers citing one of ours. found: {'citers': [Citer], 'missing': int}."""
+    lines = []
+    citers = found.get("citers", []) if found else []
+    for c in citers[:limit]:
+        title = escape(_short(c.title, 80), quote=False)
+        title = f'<a href="{escape(c.url)}">{title}</a>' if c.url else title
+        who = c.authors[0].split()[-1] if c.authors else ""
+        who += " et al." if len(c.authors) > 1 else ""
+        where = " ".join(str(x) for x in (c.venue, c.year) if x)
+        meta = " · ".join(escape(x, quote=False) for x in (who, where) if x)
+        lines.append(f"   └ {title}" + (f" <i>({meta})</i>" if meta else ""))
+    if len(citers) > limit:
+        lines.append(f"   └ <i>…and {len(citers) - limit} more</i>")
+    if found and found.get("missing"):
+        n = found["missing"]
+        lines.append(f"   └ <i>{n} not identified yet, I'll keep checking</i>")
+    return lines
+
+
+def daily(report, new_pubs, changed, citers=None):
+    """new_pubs: [PaperForecast]; changed: [(PaperForecast, delta)];
+    citers: {pub_id: {'citers': [Citer], 'missing': int}} from citers.find_new.
+    None when nothing happened."""
+    citers = citers or {}
+    changed_ids = {p.pub_id for p, _ in changed}
+    by_id = {p.pub_id: p for p in report.papers}
+    late = [(by_id[pid], f) for pid, f in citers.items()
+            if pid not in changed_ids and pid in by_id and f.get("citers")]
+    if not new_pubs and not changed and not late:
         return None
     a = report.author
     net = sum(d for _, d in changed)
@@ -43,6 +74,15 @@ def daily(report, new_pubs, changed):
         lines.append("")
         for p, d in sorted(changed, key=lambda t: t[1], reverse=True):
             lines.append(f"<b>{_signed(d)}</b>  {_title(p)}")
+            if d > 0:
+                lines += _citer_lines(citers.get(p.pub_id))
+    if late:
+        if lines:
+            lines.append("")
+        lines.append("📄 <b>More citing papers found</b>")
+        for p, f in late:
+            lines.append(_title(p))
+            lines += _citer_lines(f)
     if new_pubs:
         if lines:
             lines.append("")
@@ -53,12 +93,13 @@ def daily(report, new_pubs, changed):
     return "\n".join(lines)
 
 
-def summary(report):
+def summary(report, title="Weekly citation report", note=None):
     a = report.author
     head = [
-        "📊 <b>Weekly citation report</b>",
+        f"📊 <b>{escape(title, quote=False)}</b>",
         f"<i>{report.today:%A, %d %B %Y}</i>",
         "",
+        *([f"⚠️ {escape(note, quote=False)}", ""] if note else []),
         f"<b>{a.citedby:,}</b> citations · h-index <b>{a.hindex}</b> · i10 <b>{a.i10index}</b>",
         "",
     ]

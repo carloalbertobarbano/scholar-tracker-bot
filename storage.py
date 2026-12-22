@@ -37,6 +37,27 @@ CREATE TABLE IF NOT EXISTS publications (
     last_seen  TEXT,
     bib_json   TEXT
 );
+CREATE TABLE IF NOT EXISTS openalex_works (
+    pub_id     TEXT PRIMARY KEY,
+    work_ids   TEXT NOT NULL,       -- JSON list of OpenAlex ids matching the paper ([] = not found)
+    matched_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS citing_works (
+    pub_id     TEXT NOT NULL,       -- our paper
+    work_id    TEXT NOT NULL,       -- OpenAlex id of the paper citing it
+    title      TEXT,
+    authors    TEXT,                -- JSON list
+    venue      TEXT,
+    year       INTEGER,
+    url        TEXT,
+    first_seen TEXT NOT NULL,
+    PRIMARY KEY (pub_id, work_id)
+);
+CREATE TABLE IF NOT EXISTS citer_pending (
+    pub_id  TEXT PRIMARY KEY,       -- Scholar citations OpenAlex couldn't show yet
+    pending INTEGER NOT NULL,
+    since   TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS meta (
     key   TEXT PRIMARY KEY,
     value TEXT
@@ -98,6 +119,27 @@ class History:
         with self.conn:
             self.conn.execute("INSERT OR REPLACE INTO meta VALUES (?, ?)", (key, str(value)))
 
+    def set_openalex_works(self, pub_id, work_ids, date):
+        with self.conn:
+            self.conn.execute("INSERT OR REPLACE INTO openalex_works VALUES (?, ?, ?)",
+                              (pub_id, json.dumps(work_ids), date.isoformat()))
+
+    def add_citers(self, pub_id, citers, date):
+        """Store citing works; ones already known keep their first_seen date."""
+        with self.conn:
+            self.conn.executemany(
+                "INSERT OR IGNORE INTO citing_works VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                [(pub_id, c.work_id, c.title, json.dumps(c.authors), c.venue, c.year, c.url,
+                  date.isoformat()) for c in citers])
+
+    def set_pending_citers(self, pub_id, pending, since):
+        with self.conn:
+            if pending > 0:
+                self.conn.execute("INSERT OR REPLACE INTO citer_pending VALUES (?, ?, ?)",
+                                  (pub_id, pending, since.isoformat()))
+            else:
+                self.conn.execute("DELETE FROM citer_pending WHERE pub_id = ?", (pub_id,))
+
     # --- reads ------------------------------------------------------------
 
     def get_meta(self, key, default=None):
@@ -120,6 +162,43 @@ class History:
                  AND citedby IS NOT NULL
                ORDER BY date""").fetchall()
         return [(dt.date.fromisoformat(d), c) for d, c in rows]
+
+    def latest_run(self):
+        """(run_at datetime, author record dict) of the most recent run, or None."""
+        row = self.conn.execute(
+            "SELECT run_at, author_json FROM runs ORDER BY run_at DESC LIMIT 1").fetchone()
+        if not row:
+            return None
+        return dt.datetime.fromisoformat(row[0]), json.loads(row[1])
+
+    def pubs_on(self, date):
+        """{pub_id: {'title', 'year', 'citations'}} for papers seen on `date`."""
+        rows = self.conn.execute(
+            """SELECT s.pub_id, p.title, p.year, s.citations
+               FROM pub_snapshots s JOIN publications p ON p.pub_id = s.pub_id
+               WHERE s.date = ?""", (date.isoformat(),)).fetchall()
+        return {pid: {"title": t, "year": y, "citations": c} for pid, t, y, c in rows}
+
+    def pub_title(self, pub_id):
+        row = self.conn.execute("SELECT title FROM publications WHERE pub_id = ?", (pub_id,)).fetchone()
+        return row[0] if row else None
+
+    def openalex_works(self, pub_id):
+        """(work_ids, matched_at date), or None if never matched."""
+        row = self.conn.execute("SELECT work_ids, matched_at FROM openalex_works WHERE pub_id = ?",
+                                (pub_id,)).fetchone()
+        return (json.loads(row[0]), dt.date.fromisoformat(row[1])) if row else None
+
+    def known_citers(self, pub_id):
+        """Set of OpenAlex ids already seen citing pub_id, or None if never looked up."""
+        ids = {r[0] for r in self.conn.execute(
+            "SELECT work_id FROM citing_works WHERE pub_id = ?", (pub_id,))}
+        return ids or None
+
+    def pending_citers(self):
+        """{pub_id: (pending count, since date)}"""
+        return {pid: (n, dt.date.fromisoformat(d)) for pid, n, d in self.conn.execute(
+            "SELECT pub_id, pending, since FROM citer_pending")}
 
 
 def _year(value):

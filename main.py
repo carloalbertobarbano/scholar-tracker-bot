@@ -1,5 +1,12 @@
+"""Daily run: fetch the profile, record it, report changes, send the weekly summary.
+
+The pieces (update, load_report, send_report) are shared with listener.py,
+which answers /report in Telegram.
+"""
 import argparse
+import contextlib
 import datetime as dt
+import fcntl
 import html
 import json
 import os
@@ -15,12 +22,14 @@ from scholarly.data_types import Author, AuthorSource
 from sqlitedict import SqliteDict
 
 import charts
+import citers
 import forecast
 import messages
 from storage import History
 
 DB_PATH = './data/db.sqlite'
 CHARTS_DIR = Path('./data/charts')
+LOCK_PATH = './data/.run.lock'
 
 
 def parse_args():
@@ -34,6 +43,22 @@ def parse_args():
     ap.add_argument('--theme', choices=['dark', 'light'],
                     help="chart theme (default: chart_theme in conf.json, else dark)")
     return ap.parse_args()
+
+
+def load_config():
+    return json.load(open('./conf.json'))
+
+
+@contextlib.contextmanager
+def run_lock():
+    """Serialise runs (daily timer, /report) that touch the database."""
+    os.makedirs(os.path.dirname(LOCK_PATH), exist_ok=True)
+    with open(LOCK_PATH, 'w') as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
 
 
 def fetch_author(author_id):
@@ -50,6 +75,69 @@ def parse_year(value):
         return None
 
 
+def update(config, db, history, run_at):
+    """Fetch the profile, record everything, and return (new_ids, deltas) vs the stored state."""
+    author = fetch_author(config['author_id'])
+    print(f"Total citations: {author['citedby']}")
+    new_ids, deltas = [], {}
+    for publication in author['publications']:
+        pid = publication['author_pub_id']
+        title = publication['bib']['title']
+        citations = publication['num_citations']
+        year = parse_year(publication['bib'].get('pub_year'))
+        # same table and format the original bot used
+        entry = {'title': title, 'citations': citations, 'year': year if year is not None else 'N/A'}
+        if pid not in db:
+            new_ids.append(pid)
+            db[pid] = entry
+        elif db[pid]['citations'] != citations:
+            deltas[pid] = citations - db[pid]['citations']
+            db[pid] = entry
+    history.record_run(run_at, author, {p['author_pub_id']: p for p in author['publications']})
+    return new_ids, deltas
+
+
+def load_report(history, today):
+    """Build the report from the most recent saved run."""
+    latest = history.latest_run()
+    if latest is None:
+        raise RuntimeError("no saved run yet")
+    run_at, author = latest
+    report = forecast.build_report(
+        today,
+        {'citedby': author['citedby'], 'hindex': author.get('hindex'),
+         'i10index': author.get('i10index'), 'cites_per_year': author.get('cites_per_year', {})},
+        history.pubs_on(run_at.date()),
+        history.pub_series(),
+        history.author_series(),
+    )
+    return report, run_at
+
+
+def find_citers(config, history, deltas, today):
+    """Papers citing the ones that just gained citations (see citers.py)."""
+    if not config.get('report_citers', True):
+        return {}
+    latest = history.latest_run()
+    surname = citers.surname_of(latest[1].get('name')) if latest else None
+    return citers.find_new(history, deltas, surname, today, api_key=config.get('openalex_api_key'))
+
+
+def send_changes(sender, report, new_ids, deltas, found=None):
+    by_id = {p.pub_id: p for p in report.papers}
+    text = messages.daily(report,
+                          [by_id[pid] for pid in new_ids if pid in by_id],
+                          [(by_id[pid], d) for pid, d in deltas.items() if pid in by_id],
+                          found)
+    if text:
+        sender.text(text)
+
+
+def send_report(sender, report, charts_dir, theme, title="Weekly citation report", note=None):
+    sender.text(messages.summary(report, title=title, note=note))
+    sender.photos(charts.render_all(report, charts_dir, theme))
+
+
 def summary_due(history, today, weekday):
     last = history.get_meta('last_summary')
     if last is None:
@@ -61,27 +149,30 @@ def summary_due(history, today, weekday):
 
 
 class Sender:
-    def __init__(self, config, dry_run):
+    def __init__(self, config, dry_run=False, bot=None):
         self.dry_run = dry_run
         self.chat_id = config['chat_id']
-        self.bot = None if dry_run else telebot.TeleBot(token=config['token'], parse_mode="html")
+        if dry_run:
+            self.bot = None
+        else:
+            self.bot = bot or telebot.TeleBot(token=config['token'], parse_mode="html")
 
     def text(self, text):
         for chunk in messages.split(text):
             if self.dry_run:
                 print("----- message -----\n" + chunk)
-            else:
-                try:
-                    self.bot.send_message(chat_id=self.chat_id, text=chunk,
-                                          disable_web_page_preview=True)
-                except telebot.apihelper.ApiTelegramException as e:
-                    if "parse" not in str(e).lower():
-                        raise
-                    # never lose a report to a formatting problem: resend as plain text
-                    print(f"Telegram rejected the formatting ({e}); sent as plain text")
-                    plain = html.unescape(re.sub(r"<[^>]+>", "", chunk))
-                    self.bot.send_message(chat_id=self.chat_id, text=plain, parse_mode="",
-                                          disable_web_page_preview=True)
+                continue
+            try:
+                self.bot.send_message(chat_id=self.chat_id, text=chunk,
+                                      disable_web_page_preview=True)
+            except telebot.apihelper.ApiTelegramException as e:
+                if "parse" not in str(e).lower():
+                    raise
+                # never lose a report to a formatting problem: resend as plain text
+                print(f"Telegram rejected the formatting ({e}); sent as plain text")
+                plain = html.unescape(re.sub(r"<[^>]+>", "", chunk))
+                self.bot.send_message(chat_id=self.chat_id, text=plain, parse_mode="",
+                                      disable_web_page_preview=True)
 
     def photos(self, paths):
         if not paths:
@@ -101,12 +192,12 @@ class Sender:
 def main():
     args = parse_args()
     os.makedirs('./data', exist_ok=True)
-    config = json.load(open('./conf.json'))
+    config = load_config()
     run_at = dt.datetime.now()
     today = run_at.date()
+    theme = args.theme or config.get('chart_theme', 'dark')
 
-    db_path = DB_PATH
-    charts_dir = CHARTS_DIR
+    db_path, charts_dir, tmp = DB_PATH, CHARTS_DIR, None
     if args.dry_run:
         tmp = tempfile.mkdtemp(prefix='scholar-tracker-')
         db_path = os.path.join(tmp, 'db.sqlite')
@@ -114,63 +205,23 @@ def main():
             shutil.copy(DB_PATH, db_path)
         charts_dir = Path(args.out)
 
-    db = SqliteDict(db_path, autocommit=True)
-    history = History(db_path)
-    sender = Sender(config, args.dry_run)
-
-    author = fetch_author(config['author_id'])
-    print(f"Total citations: {author['citedby']}")
-
-    pubs = {}
-    for publication in author['publications']:
-        pubs[publication['author_pub_id']] = {
-            'title': publication['bib']['title'],
-            'citations': publication['num_citations'],
-            'year': parse_year(publication['bib'].get('pub_year')),
-        }
-
-    # Detect changes against the stored state (same table the original bot used).
-    new_ids, deltas = [], {}
-    for pid, p in pubs.items():
-        stored_year = p['year'] if p['year'] is not None else 'N/A'
-        entry = {'title': p['title'], 'citations': p['citations'], 'year': stored_year}
-        if pid not in db:
-            new_ids.append(pid)
-            db[pid] = entry
-        elif db[pid]['citations'] != p['citations']:
-            deltas[pid] = p['citations'] - db[pid]['citations']
-            db[pid] = entry
-
-    history.record_run(run_at, author,
-                       {p['author_pub_id']: p for p in author['publications']})
-
-    report = forecast.build_report(
-        today,
-        {'citedby': author['citedby'], 'hindex': author.get('hindex'),
-         'i10index': author.get('i10index'),
-         'cites_per_year': author.get('cites_per_year', {})},
-        pubs,
-        history.pub_series(),
-        history.author_series(),
-    )
-    by_id = {p.pub_id: p for p in report.papers}
-
-    text = messages.daily(report,
-                          [by_id[pid] for pid in new_ids],
-                          [(by_id[pid], d) for pid, d in deltas.items()])
-    if text:
-        sender.text(text)
-
-    if args.summary or summary_due(history, today, int(config.get('summary_weekday', 0))):
-        sender.text(messages.summary(report))
-        sender.photos(charts.render_all(report, charts_dir, args.theme or config.get('chart_theme', 'dark')))
-        history.set_meta('last_summary', today.isoformat())
-
-    db.commit()
-    db.close()
-    history.close()
-    if args.dry_run:
-        shutil.rmtree(os.path.dirname(db_path), ignore_errors=True)
+    with run_lock():
+        db = SqliteDict(db_path, autocommit=True)
+        history = History(db_path)
+        try:
+            sender = Sender(config, args.dry_run)
+            new_ids, deltas = update(config, db, history, run_at)
+            report, _ = load_report(history, today)
+            send_changes(sender, report, new_ids, deltas, find_citers(config, history, deltas, today))
+            if args.summary or summary_due(history, today, int(config.get('summary_weekday', 0))):
+                send_report(sender, report, charts_dir, theme)
+                history.set_meta('last_summary', today.isoformat())
+        finally:
+            db.commit()
+            db.close()
+            history.close()
+            if tmp:
+                shutil.rmtree(tmp, ignore_errors=True)
 
 
 if __name__ == '__main__':
