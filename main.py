@@ -79,6 +79,17 @@ def update(config, db, history, run_at):
     """Fetch the profile, record everything, and return (new_ids, deltas) vs the stored state."""
     author = fetch_author(config['author_id'])
     print(f"Total citations: {author['citedby']}")
+    # Scholar gives a paper a new id when e.g. the published version replaces the
+    # preprint: keep its history instead of treating it as a new paper.
+    current = {p['author_pub_id']: p['bib']['title'] for p in author['publications']}
+    for old_id, new_id in history.replaced_pubs(current).items():
+        print(f"{old_id} was replaced by {new_id}, moving its history: {current[new_id]}")
+        if old_id in db:
+            if new_id not in db:
+                db[new_id] = db[old_id]
+            del db[old_id]
+        history.rename_pub(old_id, new_id)
+
     new_ids, deltas = [], {}
     for publication in author['publications']:
         pid = publication['author_pub_id']

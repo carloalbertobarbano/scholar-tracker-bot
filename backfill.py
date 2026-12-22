@@ -9,16 +9,11 @@ citation count first. Unmatched entries are skipped. Existing snapshots in
 TARGET_DB are never overwritten.
 """
 import datetime as dt
-import re
 import sys
 
 from sqlitedict import SqliteDict
 
-from storage import History
-
-
-def norm(title):
-    return re.sub(r"[^a-z0-9]+", " ", title.lower()).strip()
+from storage import History, norm_title
 
 
 def match(old, current, profile):
@@ -26,12 +21,12 @@ def match(old, current, profile):
     counts = {pid: v["citations"] for pid, v in old.items() if pid.startswith(profile + ":")}
     by_title = {}
     for pid, v in current.items():
-        by_title.setdefault(norm(v["title"]), []).append(pid)
+        by_title.setdefault(norm_title(v["title"]), []).append(pid)
     pairs = []
     for opid, ov in old.items():
         if opid.startswith(profile + ":"):
             continue
-        for cpid in by_title.get(norm(ov["title"]), []):
+        for cpid in by_title.get(norm_title(ov["title"]), []):
             # citation counts rarely drop much; a large drop means a different entry
             if ov["citations"] <= current[cpid]["citations"] + 2:
                 pairs.append((abs(current[cpid]["citations"] - ov["citations"]), opid, cpid))

@@ -10,11 +10,12 @@ runs (for up to PENDING_DAYS days), so late arrivals still get reported.
 """
 import datetime as dt
 import difflib
-import re
 import time
 from dataclasses import dataclass
 
 import requests
+
+from storage import norm_title
 
 API = "https://api.openalex.org"
 USER_AGENT = "scholar-tracker-bot/1.0 (personal use)"
@@ -61,14 +62,14 @@ class OpenAlex:
 
     def match(self, title, surname):
         """OpenAlex ids of works that are this paper (Scholar merges versions, OpenAlex may not)."""
-        query = " ".join(_norm(title).split()[:30])
+        query = " ".join(norm_title(title).split()[:30])
         data = self.get("/works", filter=f"title.search:{query}", per_page=25,
                         select="id,display_name,authorships")
         ids = []
         for w in data.get("results", []):
-            if difflib.SequenceMatcher(None, _norm(title), _norm(w.get("display_name"))).ratio() < MATCH_RATIO:
+            if difflib.SequenceMatcher(None, norm_title(title), norm_title(w.get("display_name"))).ratio() < MATCH_RATIO:
                 continue
-            names = " ".join(_norm(a.get("raw_author_name") or a.get("author", {}).get("display_name"))
+            names = " ".join(norm_title(a.get("raw_author_name") or a.get("author", {}).get("display_name"))
                              for a in w.get("authorships", []))
             if surname and surname not in names.split():
                 continue
@@ -156,10 +157,6 @@ def _short_id(url):
     return url.rsplit("/", 1)[-1]
 
 
-def _norm(text):
-    return re.sub(r"[^a-z0-9]+", " ", (text or "").lower()).strip()
-
-
 def surname_of(name):
-    words = _norm(name).split()
+    words = norm_title(name).split()
     return words[-1] if words else None

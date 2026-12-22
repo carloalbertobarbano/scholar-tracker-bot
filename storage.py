@@ -6,6 +6,7 @@ every run, so trends are built from our own observations over time.
 """
 import datetime as dt
 import json
+import re
 import sqlite3
 from collections import defaultdict
 
@@ -119,6 +120,21 @@ class History:
         with self.conn:
             self.conn.execute("INSERT OR REPLACE INTO meta VALUES (?, ?)", (key, str(value)))
 
+    def rename_pub(self, old_id, new_id):
+        """Move everything recorded under old_id to new_id. Rows new_id already has win."""
+        with self.conn:
+            first_seen = self.conn.execute(
+                "SELECT first_seen FROM publications WHERE pub_id = ?", (old_id,)).fetchone()
+            for table in ("publications", "pub_snapshots", "citing_works", "citer_pending"):
+                self.conn.execute(f"UPDATE OR IGNORE {table} SET pub_id = ? WHERE pub_id = ?",
+                                  (new_id, old_id))
+                self.conn.execute(f"DELETE FROM {table} WHERE pub_id = ?", (old_id,))
+            if first_seen:
+                self.conn.execute("UPDATE publications SET first_seen = ? WHERE pub_id = ?",
+                                  (first_seen[0], new_id))
+            # match again on OpenAlex: the new version may be a separate work there
+            self.conn.execute("DELETE FROM openalex_works WHERE pub_id IN (?, ?)", (old_id, new_id))
+
     def set_openalex_works(self, pub_id, work_ids, date):
         with self.conn:
             self.conn.execute("INSERT OR REPLACE INTO openalex_works VALUES (?, ?, ?)",
@@ -179,6 +195,31 @@ class History:
                WHERE s.date = ?""", (date.isoformat(),)).fetchall()
         return {pid: {"title": t, "year": y, "citations": c} for pid, t, y, c in rows}
 
+    def replaced_pubs(self, current):
+        """{old_id: new_id} for entries Scholar replaced (e.g. a preprint by its published version).
+
+        current: {pub_id: title} on the profile now. An entry counts as replaced when it
+        is gone from the profile and exactly one entry with the same title appeared after
+        it was last seen. Anything ambiguous is left alone.
+        """
+        known = {pid: (title, first, last) for pid, title, first, last in self.conn.execute(
+            "SELECT pub_id, title, first_seen, last_seen FROM publications")}
+        gone, here = defaultdict(list), defaultdict(list)
+        for pid, (title, _, last) in known.items():
+            if pid not in current:
+                gone[norm_title(title)].append((pid, last))
+        for pid, title in current.items():
+            here[norm_title(title)].append(pid)
+        out = {}
+        for title, olds in gone.items():
+            if not title or len(olds) != 1:
+                continue
+            old_id, last_seen = olds[0]
+            newer = [pid for pid in here[title] if pid not in known or known[pid][1] > last_seen]
+            if len(newer) == 1:
+                out[old_id] = newer[0]
+        return out
+
     def pub_title(self, pub_id):
         row = self.conn.execute("SELECT title FROM publications WHERE pub_id = ?", (pub_id,)).fetchone()
         return row[0] if row else None
@@ -199,6 +240,10 @@ class History:
         """{pub_id: (pending count, since date)}"""
         return {pid: (n, dt.date.fromisoformat(d)) for pid, n, d in self.conn.execute(
             "SELECT pub_id, pending, since FROM citer_pending")}
+
+
+def norm_title(title):
+    return re.sub(r"[^a-z0-9]+", " ", (title or "").lower()).strip()
 
 
 def _year(value):
